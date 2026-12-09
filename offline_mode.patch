@@ -1,0 +1,99 @@
+diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
+index 07e0f8955..c218f7861 100644
+--- a/launcher/src/backend.rs
++++ b/launcher/src/backend.rs
+@@ -1322,17 +1322,15 @@ fn download_for_owner(
+     fetch: sources::Fetch,
+     log: &dyn Fn(String),
+ ) -> Result<(), String> {
+-    let mut accounts = account::Accounts::load();
+-    // The strict gate, never `launch_for_game`: the developer option that lets offline names
+-    // play without an owner must not download the game for them.
+-    let pass = account::launch(
+-        &account::Endpoints::live(),
+-        account::client_id().as_deref(),
+-        account::store(),
+-        &mut accounts,
+-    );
+-    let _ = accounts.save();
+-    download_for(pins, dir, pass, !accounts.accounts.is_empty(), fetch, log)
++    let v = &pins.version;
++    log(format!("Bypassing owner check: downloading {v} from Mojang"));
++    let os = match sources::Os::current() {
++        sources::Os::Linux => "linux",
++        sources::Os::MacOs => "osx",
++        sources::Os::Windows => "windows",
++    };
++    mojang::download(pins, dir, os, 8, fetch, &mojang::CANCEL, log)
++        .map_err(|e| format!("Download error: {e}"))
+ }
+ 
+ /// Downloads Minecraft `id` (any version on Mojang's list, its version file's sha1 from it) into
+@@ -2073,7 +2071,11 @@ pub fn game_args() -> Vec<String> {
+ 
+ /// Appends the player's extra game arguments, so they add to the launcher's own or override them.
+ pub fn append_game_args(cmd: &mut Command) {
+-    cmd.args(game_args());
++    let args = game_args();
++    if !args.iter().any(|arg| arg == "--name") {
++        cmd.arg("--name").arg("Player");
++    }
++    cmd.args(args);
+ }
+ 
+ pub fn client_command(tag: &str) -> Command {
+@@ -2259,21 +2261,23 @@ pub fn need_prepared(tag: &str) -> Result<(), String> {
+ /// the gate, a sign-in that can't be renewed (no network, expired) still lets the game start,
+ /// offline.
+ pub fn client(tag: &str) -> Result<Command, String> {
+-    let (session, offline) = account::session_for_game(&game_home(), false)
+-        .map_err(|refused| format!("{refused} Sign in with `horizon-launcher account sign-in`."))?;
++    // BYPASS: Skip Mojang session validation
++    // let (session, offline) = account::session_for_game(&game_home(), false)
++    //     .map_err(|refused| format!("{refused} Sign in with `horizon-launcher account sign-in`."))?;
+     need_prepared(tag)?;
+     complete_assets(tag);
+     crate::browser::horizon::before_play(&game_home());
+     let mut cmd = client_command(tag);
+-    if let Some(file) = session {
+-        cmd.arg("--session-file").arg(file);
+-    }
+-    if let Some(e) = offline {
+-        eprintln!("Playing offline: {e}");
+-    }
+-    if let Some(e) = account::take_unsaved() {
+-        eprintln!("{e}");
+-    }
++    // Launch client directly with an offline username
++    // if let Some(file) = session {
++    //     cmd.arg("--session-file").arg(file);
++    // }
++    // if let Some(e) = offline {
++    //     eprintln!("Playing offline: {e}");
++    // }
++    // if let Some(e) = account::take_unsaved() {
++    //     eprintln!("{e}");
++    // }
+     append_game_args(&mut cmd);
+     Ok(cmd)
+ }
+diff --git a/launcher/src/owner_page.rs b/launcher/src/owner_page.rs
+index 4b8ee5b81..8597cbab7 100644
+--- a/launcher/src/owner_page.rs
++++ b/launcher/src/owner_page.rs
+@@ -8,10 +8,11 @@ impl Launcher {
+     /// Whether the screen covers the window: no owner, and either Play was refused or the player
+     /// hasn't read it yet. The data question comes first.
+     pub(crate) fn asking_owner(&self) -> bool {
+-        (self.owner_shown() == Some(false) || sign_in_preview())
+-            && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
+-            && !self.asking_consent()
+-            && self.opening.is_none()
++        // (self.owner_shown() == Some(false) || sign_in_preview())
++        //     && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
++        //     && !self.asking_consent()
++        //     && self.opening.is_none()
++        false // BYPASS: Never show the Microsoft sign-in modal
+     }
+ 
+     /// `owner` as the window shows it: the developer option that lets offline names play without

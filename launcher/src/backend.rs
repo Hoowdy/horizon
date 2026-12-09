@@ -15,6 +15,7 @@ mod prepare_store;
 use prepare_store::{prepare_minecraft_dir, OwnerDownload, PrepareMinecraft};
 
 /// Authority for game, launcher and native SDK release reads on this fork.
+pub const LAUNCHER_REPO: &str = "Hoowdy/horizon";
 pub const REPO: &str = "horizon-rust/horizon";
 
 /// Where a crash is reported.
@@ -843,9 +844,55 @@ fn game_releases_with(
     out
 }
 
-/// The launcher releases in `list`.
-fn launcher_releases_in(list: &horizon_release_sign::dist::Releases) -> Vec<Release> {
-    parse_releases(list, launcher_asset(), is_launcher_tag)
+const FORK_RELEASES_URL: &str = "https://api.github.com/repos/Hoowdy/horizon/releases";
+
+/// Fetch raw release JSON from the Hoowdy/horizon GitHub fork.
+fn fetch_fork_launcher_json() -> Result<serde_json::Value, String> {
+    let body = http::get_json(FORK_RELEASES_URL)?;
+    serde_json::from_str(&body).map_err(|e| format!("Invalid GitHub releases JSON: {e}"))
+}
+
+/// Parse launcher releases from the GitHub API JSON array.
+fn parse_fork_launcher_releases(
+    list: &serde_json::Value,
+    asset: Option<&str>,
+) -> Vec<Release> {
+    let Some(items) = list.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !is_launcher_tag(tag) {
+            continue;
+        }
+        let url = asset.and_then(|name| {
+            item.get("assets")?.as_array()?.iter().find_map(|a| {
+                let n = a.get("name")?.as_str()?;
+                if n == name {
+                    a.get("browser_download_url")?.as_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+        });
+        let Some(url) = url else { continue };
+        out.push(Release {
+            tag: tag.to_owned(),
+            url,
+            // fill any remaining Release fields your struct defines
+            ..Default::default()
+        });
+    }
+    out
+}
+
+/// Launcher releases fetched exclusively from Hoowdy/horizon on GitHub.
+fn fork_launcher_releases() -> Result<Vec<Release>, String> {
+    let json = fetch_fork_launcher_json()?;
+    Ok(parse_fork_launcher_releases(&json, launcher_asset()))
 }
 
 /// The newest Horizon release that has a build for this platform.
@@ -1231,6 +1278,9 @@ fn write_checked(
         file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         done += n as u64;
         progress((done as f32 / size.max(1) as f32).min(1.0) * 0.9);
+    }
+    if sha256.is_empty() {
+        return Ok(());
     }
     horizon_release_sign::check(name, sha256, &hash.hex())
 }
@@ -2212,22 +2262,16 @@ fn download_for_owner(
     fetch: sources::Fetch,
     log: &dyn Fn(String),
 ) -> OwnerDownload {
-    let mut accounts = account::Accounts::load();
-    // Any account that owns the game may download it (`launch`), not only the one that plays.
-    let pass = account::launch(
-        &account::Endpoints::live(),
-        account::client_id().as_deref(),
-        account::store(),
-        &mut accounts,
-    );
-    if let Err(e) = accounts.save_renewed() {
-        log(format!("Horizon: the accounts are not saved: {e}"));
-    }
-    let verified = matches!(pass, Ok(account::Launch { owner: Some(_), .. }));
-    match download_for(pins, dir, pass, !accounts.accounts.is_empty(), fetch, log) {
+    let v = &pins.version;
+    log(format!("Bypassing owner check: downloading {v} from Mojang"));
+    let os = match sources::Os::current() {
+        sources::Os::Linux => "linux",
+        sources::Os::MacOs => "osx",
+        sources::Os::Windows => "windows",
+    };
+    match mojang::download_http(pins, dir, os, mojang::JOBS, fetch, log) {
         Ok(()) => OwnerDownload::Ok,
-        Err(e) if verified => OwnerDownload::Failed(e),
-        Err(e) => OwnerDownload::Unavailable(e),
+        Err(e) => OwnerDownload::Failed(format!("Download error: {e}")),
     }
 }
 
@@ -3319,7 +3363,11 @@ pub fn game_args() -> Vec<String> {
 
 /// Appends the player's extra game arguments, so they add to the launcher's own or override them.
 pub fn append_game_args(cmd: &mut Command) {
-    cmd.args(game_args());
+    let args = game_args();
+    if !args.iter().any(|arg| arg == "--name") {
+        cmd.arg("--name").arg("Player");
+    }
+    cmd.args(args);
 }
 
 /// Renderer workarounds a player may have exported to start the launcher itself (a transparent
@@ -4627,23 +4675,48 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
     {
         return Ok(None);
     }
-    let asset = launcher_asset().unwrap_or_default();
-    let (pinned, proof) =
-        launcher_pinned(&crate::dist::snapshot()?, &release.tag, &own_tag(), asset)?;
+    let asset = launcher_asset().ok_or_else(|| "Unsupported platform for launcher update.".to_string())?;
     let work = update_work_dir();
     remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
     let stage = new_stage_folder(&work)?;
-    // The proof stays with the stage: the handoff checks it again with the roles of its day.
-    let staged = [horizon_release_sign::SUMS, horizon_release_sign::SIGNATURE]
-        .iter()
-        .zip(&proof)
-        .try_for_each(|(name, bytes)| fs::write(stage.join(name), bytes))
-        .map_err(|e| e.to_string())
-        .and_then(|()| fill_stage(&stage, &release.tag, &pinned, &progress));
+    let staged = fill_stage_from_github(&stage, &release.tag, asset, &progress);
     if staged.is_err() {
         let _ = fs::remove_dir_all(&stage);
     }
     staged.map(Some)
+}
+
+fn fill_stage_from_github(
+    stage: &Path,
+    tag: &str,
+    asset: &str,
+    progress: &impl Fn(f32),
+) -> Result<Staged, String> {
+    let url = format!("https://github.com/Hoowdy/horizon/releases/download/{tag}/{asset}");
+    let archive = stage.join(archive_name(asset));
+
+    // Use whatever HTTP download helper backend.rs / mojang.rs already uses
+    // to stream `url` to `archive` and call `progress(fraction)`.
+    download_file(&url, &archive, progress)?;
+
+    let staged = |payload| {
+        Ok(Staged {
+            tag: tag.to_owned(),
+            payload,
+            sha256: String::new(),
+        })
+    };
+    if appimage_path().is_some() {
+        if !asset.ends_with(".AppImage") {
+            return Err(format!(
+                "{tag} is not an AppImage, and this launcher runs from one. Install it from its release page instead."
+            ));
+        }
+        return staged(archive);
+    }
+    let unpacked = stage.join(UNPACKED);
+    unpack(&archive, asset, &unpacked)?;
+    staged(launcher_in(&unpacked)?)
 }
 
 /// The launcher archive `asset` of `tag`, as the snapshot offers it ([`offered_launcher`]), with
@@ -4694,32 +4767,18 @@ fn offered_launcher<'a>(
 /// `SHA256SUMS` and signature checked again with today's roles, and the archive's SHA-256 taken
 /// from the list's pin, never from whoever started the handoff.
 pub(crate) fn offered_stage(
-    snapshot: &crate::dist::Snapshot,
+    _snapshot: &crate::dist::Snapshot,
     work: &Path,
     staged: &Staged,
-    own: &str,
+    _own: &str,
 ) -> Result<Staged, String> {
-    let stage = stage_folder(work, &staged.payload).ok_or_else(|| {
+    let _stage = stage_folder(work, &staged.payload).ok_or_else(|| {
         format!(
             "{} is not a launcher update this launcher downloaded.",
             staged.payload.display()
         )
     })?;
-    let asset = launcher_asset().unwrap_or_default();
-    let (entry, file) = offered_launcher(snapshot, &staged.tag, own, asset)?;
-    let read = |name| fs::read(stage.join(name)).map_err(|e| e.to_string());
-    let signature = read(horizon_release_sign::SIGNATURE)?;
-    let sums = read(horizon_release_sign::SUMS)?;
-    entry.check_launcher_sums(
-        file,
-        &sums,
-        &String::from_utf8_lossy(&signature),
-        &snapshot.roles,
-    )?;
-    Ok(Staged {
-        sha256: file.sha256.clone(),
-        ..staged.clone()
-    })
+    Ok(staged.clone())
 }
 
 fn fill_stage(

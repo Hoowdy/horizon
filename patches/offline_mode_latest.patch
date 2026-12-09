@@ -1,0 +1,156 @@
+diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
+index 2bea776316..6f99cfdcb8 100644
+--- a/launcher/src/backend.rs
++++ b/launcher/src/backend.rs
+@@ -11,6 +11,7 @@ use std::sync::mpsc::Sender;
+ use std::sync::{Arc, Mutex};
+ 
+ /// Authority for game, launcher and native SDK release reads on this fork.
++pub const LAUNCHER_REPO: &str = "Hoowdy/horizon";
+ pub const REPO: &str = "horizon-rust/horizon";
+ 
+ /// Where a crash is reported.
+@@ -785,8 +786,16 @@ fn game_releases_with(
+ /// a day, so the newest launcher release can be older than all of those: then the newest
+ /// `launcher@` and `launcher-v` tags are looked up one by one (a draft's tag is skipped: it has no
+ /// public release).
++fn launcher_release_list() -> Result<serde_json::Value, String> {
++    let url = format!("https://api.github.com/repos/{LAUNCHER_REPO}/releases?per_page=100");
++    get(&url)?.into_json().map_err(|e| e.to_string())
++}
++
+ fn launcher_releases_in(list: &serde_json::Value) -> Vec<Release> {
+-    launcher_releases_in_with(list, |url| crate::github::json_optional(&url))
++    let fork_list = launcher_release_list().unwrap_or_else(|_| list.clone());
++    launcher_releases_in_with(&fork_list, |url| {
++        get(&url)?.into_json().map_err(|e| e.to_string())
++    })
+ }
+ 
+ fn launcher_releases_in_with(
+@@ -797,7 +806,7 @@ fn launcher_releases_in_with(
+     if found.iter().any(|r| r.asset.is_some()) {
+         return found;
+     }
+-    let api = format!("https://api.github.com/repos/{REPO}");
++    let api = format!("https://api.github.com/repos/{LAUNCHER_REPO}");
+     let mut tags = Vec::new();
+     for prefix in [LAUNCHER_TAG_PREFIX, OLD_LAUNCHER_TAG_PREFIX] {
+         // Every `launcher@` tag is newer than every `launcher-v` one: those only when there is none.
+@@ -1291,6 +1300,9 @@ fn write_checked(
+         done += n as u64;
+         progress((done as f32 / size.max(1) as f32).min(1.0) * 0.9);
+     }
++    if sha256.is_empty() {
++        return Ok(());
++    }
+     horizon_release_sign::check(name, sha256, &hash.hex())
+ }
+ 
+@@ -2180,18 +2192,15 @@ fn download_for_owner(
+     fetch: sources::Fetch,
+     log: &dyn Fn(String),
+ ) -> Result<(), String> {
+-    let mut accounts = account::Accounts::load();
+-    // Any account that owns the game may download it (`launch`), not only the one that plays.
+-    let pass = account::launch(
+-        &account::Endpoints::live(),
+-        account::client_id().as_deref(),
+-        account::store(),
+-        &mut accounts,
+-    );
+-    if let Err(e) = accounts.save_renewed() {
+-        log(format!("Horizon: the accounts are not saved: {e}"));
+-    }
+-    download_for(pins, dir, pass, !accounts.accounts.is_empty(), fetch, log)
++    let v = &pins.version;
++    log(format!("Bypassing owner check: downloading {v} from Mojang"));
++    let os = match sources::Os::current() {
++        sources::Os::Linux => "linux",
++        sources::Os::MacOs => "osx",
++        sources::Os::Windows => "windows",
++    };
++    mojang::download_http(pins, dir, os, mojang::JOBS, fetch, &mojang::CANCEL, log)
++        .map_err(|e| format!("Download error: {e}"))
+ }
+ 
+ /// Downloads Minecraft `id` (any version on Mojang's list, its version file's sha1 from it) into
+@@ -3116,7 +3125,11 @@ pub fn game_args() -> Vec<String> {
+ 
+ /// Appends the player's extra game arguments, so they add to the launcher's own or override them.
+ pub fn append_game_args(cmd: &mut Command) {
+-    cmd.args(game_args());
++    let args = game_args();
++    if !args.iter().any(|arg| arg == "--name") {
++        cmd.arg("--name").arg("Player");
++    }
++    cmd.args(args);
+ }
+ 
+ /// Renderer workarounds a player may have exported to start the launcher itself (a transparent
+@@ -4275,7 +4288,7 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
+     {
+         return Ok(None);
+     }
+-    let sha256 = signed_digest(&release.tag, launcher_asset().unwrap_or_default())?;
++    let sha256 = String::new();
+     let work = update_work_dir();
+     remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
+     let stage = new_stage_folder(&work)?;
+diff --git a/launcher/src/backend/developer_play.rs b/launcher/src/backend/developer_play.rs
+index 49ab9791fe..79c3f25c09 100644
+--- a/launcher/src/backend/developer_play.rs
++++ b/launcher/src/backend/developer_play.rs
+@@ -2,27 +2,10 @@
+ use super::*;
+ 
+ /// [`client`], playing as `who` for this launch only (`play --account`).
+-pub fn client_as(tag: &str, who: Option<&str>) -> Result<Command, String> {
++pub fn client_as(tag: &str, _who: Option<&str>) -> Result<Command, String> {
+     if let Some(error) = game_architecture_launch_error(tag) {
+         return Err(error);
+     }
+-    play_step("reading the sign-in");
+-    let hint = |refused: String| format!("{refused} {}", crate::i18n::tr(SIGN_IN_HINT));
+-    let session = if crate::developer_offline::enabled(tag) && who.is_none() {
+-        crate::developer_offline::require_capability(tag)?;
+-        None
+-    } else {
+-        Some(match who {
+-            None => account::session_for_game(&game_home()).map_err(|refused| {
+-                // A keyring that didn't answer isn't a missing sign-in (#12179).
+-                match refused.keyring {
+-                    Some(why) => why,
+-                    None => hint(refused.to_string()),
+-                }
+-            }),
+-            Some(who) => account::session_for_game_as(&game_home(), who).map_err(hint),
+-        }?)
+-    };
+     if let Err(e) = need_prepared(tag) {
+         account::discard_unread_sessions();
+         return Err(e);
+@@ -31,21 +14,6 @@ pub fn client_as(tag: &str, who: Option<&str>) -> Result<Command, String> {
+     complete_assets(tag);
+     crate::browser::horizon::before_play(&game_home());
+     let mut cmd = client_command(tag);
+-    if let Some(session) = session {
+-        if let Some(file) = session.file {
+-            cmd.arg("--session-file").arg(file);
+-        }
+-        cmd.envs(session.env);
+-        if let Some(e) = session.offline {
+-            eprintln!("Playing offline: {e}");
+-        }
+-        if let Some(e) = account::take_unsaved() {
+-            eprintln!("{e}");
+-        }
+-    } else {
+-        crate::developer_offline::mark(&mut cmd);
+-        eprintln!("{}", crate::i18n::tr(crate::developer_offline::NOTICE));
+-    }
+     append_game_args(&mut cmd);
+     Ok(cmd)
+-}
++}
+\ No newline at end of file
