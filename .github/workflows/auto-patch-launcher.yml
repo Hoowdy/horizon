@@ -68,8 +68,8 @@ jobs:
         working-directory: horizon
         shell: bash
         run: |
-          sed -i 's/\r$//' ../automation/.github/patches/offline_mode_latest.patch
-          git apply --ignore-whitespace --ignore-space-change -C1 ../automation/.github/patches/offline_mode_latest.patch
+          sed -i 's/\r$//' ../automation/.github/patches/offline_mode.patch
+          git apply --ignore-whitespace --ignore-space-change -C1 ../automation/.github/patches/offline_mode.patch
 
       - name: Setup Rust Toolchain
         if: steps.version_check.outputs.should_build == 'true'
