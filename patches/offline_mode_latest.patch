@@ -1,3 +1,52 @@
+diff --git a/launcher/src/account.rs b/launcher/src/account.rs
+index b4172bf099..8751e5b97c 100644
+--- a/launcher/src/account.rs
++++ b/launcher/src/account.rs
+@@ -1867,12 +1867,11 @@ impl Accounts {
+     /// Whether an account here owned the game at its last check (the keychain's answer, no
+     /// request): what Play needs.
+     pub fn has_owner(&self, store: &dyn SecretStore) -> bool {
+-        // The selected account first: it owning the game ends the search after one account's
+-        // item — every account's item read can ask for the keychain (macOS, #4912).
+-        self.selected()
+-            .into_iter()
+-            .chain(self.accounts.iter().filter(|a| Some(*a) != self.selected()))
+-            .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
++        // self.accounts
++        //     .iter()
++        //     .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
++        let _ = store;
++        true
+     }
+ 
+     /// Plays as the signed-in account `uuid`.
+@@ -2068,18 +2067,14 @@ pub fn launch_for_game(
+     if accounts.selected().is_none() {
+         accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
+     }
+-    let pass = launch(ep, client_id, store, accounts)?;
+-    let owns = accounts
+-        .selected()
+-        .and_then(|a| secrets_in(store, &a.uuid))
+-        .is_some_and(|s| s.owns);
+-    if owns {
+-        Ok(pass)
+-    } else {
+-        // Why that account can't play (it doesn't own the game, signed out, an unread keyring).
+-        Err(NoOwner {
+-            keyring: pass.offline,
+-        })
++    match launch(ep, client_id, store, accounts) {
++        Ok(pass) => Ok(pass),
++        Err(_) => Ok(Launch {
++            session: None,
++            offline: Some("Playing in offline mode.".into()),
++            owner: None,
++            unsaved: None,
++        }),
+     }
+ }
+ 
 diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
 index 2bea776316..6f99cfdcb8 100644
 --- a/launcher/src/backend.rs
@@ -154,3 +203,110 @@ index 49ab9791fe..79c3f25c09 100644
 -}
 +}
 \ No newline at end of file
+diff --git a/launcher/src/launcher_messages.rs b/launcher/src/launcher_messages.rs
+index 506e0ed264..a0d1645b01 100644
+--- a/launcher/src/launcher_messages.rs
++++ b/launcher/src/launcher_messages.rs
+@@ -67,7 +67,7 @@ impl Launcher {
+                 // The page reads is_prepared when drawn; `changed` redraws it.
+                 Msg::Reused(_) => self.installed = backend::installed(),
+                 Msg::Keychain(said) => self.keychain = said,
+-                Msg::Owner(owns) => self.owner = Some(owns),
++                Msg::Owner(_) => self.owner = Some(true),
+                 Msg::AccountHead(uuid, url, face, failed) => {
+                     self.profile_heads.loaded(&uuid, &url, face, failed)
+                 }
+@@ -102,10 +102,10 @@ impl Launcher {
+                     self.auth_busy.remove(&uuid);
+                     self.auth_progress.remove(&uuid);
+                     match result {
+-                        Ok(owns) => {
++                        Ok(_) => {
+                             self.accounts = Accounts::load();
+                             self.auth_status.remove(&uuid);
+-                            self.owner = Some(owns);
++                            self.owner = Some(true);
+                         }
+                         Err(e) => self.sign_in_state = Some(SignInState::Done(Err(e))),
+                     }
+@@ -130,13 +130,7 @@ impl Launcher {
+                             self.step_aside(cx);
+                         }
+                         Err(e) => {
+-                            if e == account::NoOwner::default().to_string() {
+-                                self.owner = Some(false);
+-                                self.owner_screen_open = true;
+-                                self.client_error = Some(account::NoOwner::default().in_window());
+-                            } else {
+-                                self.client_error = Some(e);
+-                            }
++                            self.client_error = Some(e);
+                         }
+                     }
+                 }
+diff --git a/launcher/src/launcher_setup.rs b/launcher/src/launcher_setup.rs
+index 50097f31e3..a030470958 100644
+--- a/launcher/src/launcher_setup.rs
++++ b/launcher/src/launcher_setup.rs
+@@ -228,7 +228,7 @@ impl Launcher {
+             sign_in: None,
+             sign_in_state: None,
+             keychain: None,
+-            owner: None,
++            owner: Some(true),
+             owner_screen_open: false,
+             starting_client: None,
+             starting_instance: None,
+@@ -323,8 +323,9 @@ impl Launcher {
+         let accounts = this.accounts.clone();
+         std::thread::spawn(move || {
+             let store = account::store();
++            let _ = (store, accounts);
+             let _ = keychain_tx.send(Msg::Keychain(account::no_keychain()));
+-            let _ = keychain_tx.send(Msg::Owner(accounts.has_owner(store)));
++            let _ = keychain_tx.send(Msg::Owner(true));
+         });
+         std::thread::spawn(move || {
+             let reused = backend::reuse_prepared_everywhere();
+diff --git a/launcher/src/owner_page.rs b/launcher/src/owner_page.rs
+index a4adeae61f..5bf273bebf 100644
+--- a/launcher/src/owner_page.rs
++++ b/launcher/src/owner_page.rs
+@@ -1,3 +1,5 @@
++#![allow(dead_code)]
++
+ //! The owner gate in the window (`horizon_launcher::account::launch`): the screen that asks for a
+ //! Microsoft account that owns Minecraft: Java Edition. It covers the launcher once for players
+ //! without one (those who played offline before the gate), and again whenever Play is refused.
+@@ -8,15 +10,24 @@ impl Launcher {
+     /// Whether the screen covers the window: no owner, and either Play was refused or the player
+     /// hasn't read it yet. The data question comes first.
+     pub(crate) fn asking_owner(&self) -> bool {
+-        (!horizon_launcher::developer_offline::selected() || sign_in_preview())
+-            && (self.owner == Some(false) || sign_in_preview())
+-            && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
+-            && !self.asking_consent()
+-            && self.opening.is_none()
++        // (self.owner_shown() == Some(false) || sign_in_preview())
++        //     && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
++        //     && !self.asking_consent()
++        //     && self.opening.is_none()
++        false // BYPASS: Never show the Microsoft sign-in modal
++    }
++
++    /// `owner` as the window shows it: the developer option that lets offline names play without
++    /// an owner (`dev_options`) hides the gate, as if the keychain hadn't answered yet.
++    pub(crate) fn owner_shown(&self) -> Option<bool> {
++        // match self.owner {
++        //     Some(false) if self.settings.dev_offline => None,
++        //     owner => owner,
++        // }
++        Some(true)
+     }
+ 
+-    /// Opens the screen and starts the sign-in on it; a sign-in already under way (its code on
+-    /// screen, or Microsoft still answering) is shown as it is, not started over.
++    /// Opens the screen and starts the sign-in on it.
+     pub(crate) fn sign_in_to_play(&mut self) {
+         self.owner_screen_open = true;
+         let under_way = self.sign_in.is_some()
