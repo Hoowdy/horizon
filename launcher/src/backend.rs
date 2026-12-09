@@ -669,19 +669,22 @@ pub fn compare_launcher_versions(a: &str, b: &str) -> std::cmp::Ordering {
 /// Every published release of the repository, both kinds, as GitHub's JSON (kept on disk with its
 /// ETag, and read through Kira's mirror past GitHub's rate limit: [`crate::github`]).
 fn release_list() -> Result<serde_json::Value, String> {
-    Ok(crate::github::json_optional(&release_list_url())?.unwrap_or_else(|| serde_json::json!([])))
+    fetch_gitlab_json(&release_list_url())
 }
 
 fn release_list_url() -> String {
     "https://gitlab.com/api/v4/projects/horizon-rust%2Fhorizon/repository/tags?per_page=100".to_string()
 }
 
-/// The game's builds as GitHub (or its mirror) lists them now, never from a copy kept on disk.
+fn fetch_gitlab_json(url: &str) -> Result<serde_json::Value, String> {
+    let resp = get(url).map_err(|e| format!("GitLab request failed: {e}"))?;
+    let text = resp.into_string().map_err(|e| format!("GitLab read failed: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("GitLab JSON parse failed: {e}"))
+}
+
 pub fn releases_from_network() -> Result<Vec<Release>, String> {
-    let list = crate::github::json_from_network(&release_list_url())?;
-    Ok(game_releases(
-        &list.unwrap_or_else(|| serde_json::json!([])),
-    ))
+    let list = fetch_gitlab_json(&release_list_url())?;
+    Ok(game_releases(&list))
 }
 
 /// The releases in `list` whose tag passes `keep`, newest first, with the asset named `asset`.
@@ -767,7 +770,7 @@ fn game_releases_with(
     asset: Option<&str>,
     fallback: Option<&str>,
 ) -> Vec<Release> {
-    let keep = |tag: &str| is_game_tag(tag) || horizon_release_sign::is_nightly(tag);
+    let keep = |tag: &str| !tag.is_empty() && !is_launcher_tag(tag);
     let mut out = parse_releases(list, asset, keep);
     if fallback.is_some() {
         // The same releases in the same order: only the asset looked for differs.
