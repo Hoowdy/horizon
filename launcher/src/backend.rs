@@ -16,9 +16,9 @@ pub const REPO: &str = "horizon-rust/horizon";
 
 /// Where a crash is reported.
 pub fn issues_url() -> String {
-    format!("https://github.com/{REPO}/issues")
+    "https://gitlab.com/api/v4/projects/horizon-rust%2Fhorizon/issues".to_string()
 }
-pub const README_URL: &str = "https://github.com/horizon-rust/horizon/blob/main/launcher/README.md";
+pub const README_URL: &str = "https://gitlab.com/horizon-rust/horizon/-/blob/main/README.md";
 /// The players' page on connecting an AI agent (the website's docs/agents.md).
 pub const AGENT_DOCS_URL: &str = "https://playhorizon.dev/docs/agents";
 /// This launcher's version: the release workflow sets `HORIZON_LAUNCHER_VERSION` from the
@@ -673,7 +673,7 @@ fn release_list() -> Result<serde_json::Value, String> {
 }
 
 fn release_list_url() -> String {
-    format!("https://api.github.com/repos/{REPO}/releases?per_page=100")
+    "https://gitlab.com/api/v4/projects/horizon-rust%2Fhorizon/repository/tags?per_page=100".to_string()
 }
 
 /// The game's builds as GitHub (or its mirror) lists them now, never from a copy kept on disk.
@@ -692,30 +692,38 @@ pub(crate) fn parse_releases(
 ) -> Vec<Release> {
     let mut out = Vec::new();
     for r in list.as_array().into_iter().flatten() {
-        let tag = r["tag_name"].as_str().unwrap_or_default();
+        let tag = r["tag_name"]
+            .as_str()
+            .or_else(|| r["name"].as_str())
+            .unwrap_or_default();
         if r["draft"].as_bool().unwrap_or(false) || !keep(tag) {
             continue;
         }
-        let found = r["assets"].as_array().into_iter().flatten().find_map(|a| {
-            let name = a["name"].as_str()?;
-            (Some(name) == asset)
-                .then(|| Some((crate::signed::asset_url(tag, name), a["size"].as_u64()?)))?
-        });
+        let published = r["published_at"]
+            .as_str()
+            .or_else(|| r["commit"]["committed_date"].as_str())
+            .unwrap_or_default();
+        let found = r["assets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|a| {
+                let name = a["name"].as_str()?;
+                (Some(name) == asset)
+                    .then(|| Some((crate::signed::asset_url(tag, name), a["size"].as_u64()?)))?
+            })
+            .or_else(|| asset.map(|name| (crate::signed::asset_url(tag, name), 0)));
+
         out.push(Release {
             tag: tag.into(),
             name: r["name"].as_str().unwrap_or_default().into(),
-            body: r["body"].as_str().unwrap_or_default().replace("\r\n", "\n"),
-            date: r["published_at"]
+            body: r["body"]
                 .as_str()
+                .or_else(|| r["message"].as_str())
                 .unwrap_or_default()
-                .chars()
-                .take(10)
-                .collect(),
-            time: r["published_at"]
-                .as_str()
-                .and_then(|d| d.get(11..16))
-                .unwrap_or_default()
-                .into(),
+                .replace("\r\n", "\n"),
+            date: published.chars().take(10).collect(),
+            time: published.get(11..16).unwrap_or_default().into(),
             asset: found,
             prerelease: r["prerelease"].as_bool().unwrap_or(false),
             nightly: None,
@@ -939,8 +947,8 @@ fn min_launcher_in(value: Option<&serde_json::Value>) -> Option<String> {
 
 /// The links from main, or the built-in ones when offline.
 pub fn links() -> Links {
-    let url = format!("https://raw.githubusercontent.com/{REPO}/main/launcher/links.json");
-    get(&url)
+    let url = "https://gitlab.com/horizon-rust/horizon/-/raw/main/launcher/links.json";
+    get(url)
         .ok()
         .and_then(|r| r.into_string().ok())
         .map_or_else(Links::default, |text| Links::parse(&text))
