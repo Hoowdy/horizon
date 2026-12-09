@@ -26,17 +26,18 @@ jobs:
         id: version_check
         shell: pwsh
         run: |
-          if ("${{ github.event.inputs.force_tag }}" -ne "") {
-            $targetTag = "${{ github.event.inputs.force_tag }}"
+          if ("${{ inputs.tag }}" -ne "") {
+            $targetTag = "${{ inputs.tag }}"
           } else {
-            # Query GitLab Releases API (URL-encoded project path: horizon-rust%2Fhorizon)
-            $gitlabReleases = Invoke-RestMethod -Uri "https://gitlab.com/api/v4/projects/horizon-rust%2Fhorizon/releases?per_page=100"
-            $latestUpstream = $gitlabReleases | Where-Object { $_.tag_name -like "launcher@*" } | Select-Object -First 1
+            $gitlabTags = Invoke-RestMethod -Uri "https://gitlab.com/api/v4/projects/horizon-rust%2Fhorizon/repository/tags?search=^launcher@&per_page=100"
+            $latestUpstream = $gitlabTags |
+              Sort-Object { [version]($_.name -replace '^launcher@', '') } -Descending |
+              Select-Object -First 1
             if (-not $latestUpstream) {
-              Write-Error "No upstream launcher release found on GitLab."
+              Write-Error "No upstream launcher tag found on GitLab."
               exit 1
             }
-            $targetTag = $latestUpstream.tag_name
+            $targetTag = $latestUpstream.name
           }
 
           Write-Host "Target upstream tag: $targetTag"
