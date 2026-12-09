@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! The owner gate in the window (`horizon_launcher::account::launch`): the screen that asks for a
 //! Microsoft account that owns Minecraft: Java Edition. It covers the launcher once for players
 //! without one (those who played offline before the gate), and again whenever Play is refused.

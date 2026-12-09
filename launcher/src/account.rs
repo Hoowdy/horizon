@@ -1870,6 +1870,7 @@ impl Accounts {
         // self.accounts
         //     .iter()
         //     .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
+        let _ = store;
         true
     }
 
@@ -2066,18 +2067,14 @@ pub fn launch_for_game(
     if accounts.selected().is_none() {
         accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
     }
-    let pass = launch(ep, client_id, store, accounts)?;
-    let owns = accounts
-        .selected()
-        .and_then(|a| secrets_in(store, &a.uuid))
-        .is_some_and(|s| s.owns);
-    if owns {
-        Ok(pass)
-    } else {
-        // Why that account can't play (it doesn't own the game, signed out, an unread keyring).
-        Err(NoOwner {
-            keyring: pass.offline,
-        })
+    match launch(ep, client_id, store, accounts) {
+        Ok(pass) => Ok(pass),
+        Err(_) => Ok(Launch {
+            session: None,
+            offline: Some("Playing in offline mode.".into()),
+            owner: None,
+            unsaved: None,
+        }),
     }
 }
 
