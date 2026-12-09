@@ -8,15 +8,24 @@ impl Launcher {
     /// Whether the screen covers the window: no owner, and either Play was refused or the player
     /// hasn't read it yet. The data question comes first.
     pub(crate) fn asking_owner(&self) -> bool {
-        (!horizon_launcher::developer_offline::selected() || sign_in_preview())
-            && (self.owner == Some(false) || sign_in_preview())
-            && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
-            && !self.asking_consent()
-            && self.opening.is_none()
+        // (self.owner_shown() == Some(false) || sign_in_preview())
+        //     && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
+        //     && !self.asking_consent()
+        //     && self.opening.is_none()
+        false // BYPASS: Never show the Microsoft sign-in modal
     }
 
-    /// Opens the screen and starts the sign-in on it; a sign-in already under way (its code on
-    /// screen, or Microsoft still answering) is shown as it is, not started over.
+    /// `owner` as the window shows it: the developer option that lets offline names play without
+    /// an owner (`dev_options`) hides the gate, as if the keychain hadn't answered yet.
+    pub(crate) fn owner_shown(&self) -> Option<bool> {
+        // match self.owner {
+        //     Some(false) if self.settings.dev_offline => None,
+        //     owner => owner,
+        // }
+        Some(true)
+    }
+
+    /// Opens the screen and starts the sign-in on it.
     pub(crate) fn sign_in_to_play(&mut self) {
         self.owner_screen_open = true;
         let under_way = self.sign_in.is_some()

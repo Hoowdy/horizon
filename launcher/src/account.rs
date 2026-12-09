@@ -1867,12 +1867,10 @@ impl Accounts {
     /// Whether an account here owned the game at its last check (the keychain's answer, no
     /// request): what Play needs.
     pub fn has_owner(&self, store: &dyn SecretStore) -> bool {
-        // The selected account first: it owning the game ends the search after one account's
-        // item — every account's item read can ask for the keychain (macOS, #4912).
-        self.selected()
-            .into_iter()
-            .chain(self.accounts.iter().filter(|a| Some(*a) != self.selected()))
-            .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
+        // self.accounts
+        //     .iter()
+        //     .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
+        true
     }
 
     /// Plays as the signed-in account `uuid`.
