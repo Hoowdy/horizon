@@ -844,57 +844,6 @@ fn game_releases_with(
     out
 }
 
-const FORK_RELEASES_URL: &str = "https://api.github.com/repos/Hoowdy/horizon/releases";
-
-/// Fetch raw release JSON from the Hoowdy/horizon GitHub fork.
-fn fetch_fork_launcher_json() -> Result<serde_json::Value, String> {
-    let body = http::get_json(FORK_RELEASES_URL)?;
-    serde_json::from_str(&body).map_err(|e| format!("Invalid GitHub releases JSON: {e}"))
-}
-
-/// Parse launcher releases from the GitHub API JSON array.
-fn parse_fork_launcher_releases(
-    list: &serde_json::Value,
-    asset: Option<&str>,
-) -> Vec<Release> {
-    let Some(items) = list.as_array() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if !is_launcher_tag(tag) {
-            continue;
-        }
-        let url = asset.and_then(|name| {
-            item.get("assets")?.as_array()?.iter().find_map(|a| {
-                let n = a.get("name")?.as_str()?;
-                if n == name {
-                    a.get("browser_download_url")?.as_str().map(str::to_owned)
-                } else {
-                    None
-                }
-            })
-        });
-        let Some(url) = url else { continue };
-        out.push(Release {
-            tag: tag.to_owned(),
-            url,
-            // fill any remaining Release fields your struct defines
-            ..Default::default()
-        });
-    }
-    out
-}
-
-/// Launcher releases fetched exclusively from Hoowdy/horizon on GitHub.
-fn fork_launcher_releases() -> Result<Vec<Release>, String> {
-    let json = fetch_fork_launcher_json()?;
-    Ok(parse_fork_launcher_releases(&json, launcher_asset()))
-}
-
 /// The newest Horizon release that has a build for this platform.
 pub fn latest(releases: &[Release]) -> Option<&Release> {
     releases.iter().find(|r| r.asset.is_some())
@@ -2269,7 +2218,7 @@ fn download_for_owner(
         sources::Os::MacOs => "osx",
         sources::Os::Windows => "windows",
     };
-    match mojang::download_http(pins, dir, os, mojang::JOBS, fetch, log) {
+    match mojang::download_http(pins, dir, os, mojang::JOBS, fetch, &mojang::CANCEL, log) {
         Ok(()) => OwnerDownload::Ok,
         Err(e) => OwnerDownload::Failed(format!("Download error: {e}")),
     }
@@ -3900,6 +3849,79 @@ fn launcher_update_from(releases: &[Release], own: &str) -> Option<Release> {
         .cloned()
 }
 
+fn launcher_release_list() -> Result<serde_json::Value, String> {
+    let url = format!("https://api.github.com/repos/{LAUNCHER_REPO}/releases?per_page=100");
+    get(&url)?.into_json().map_err(|e| e.to_string())
+}
+
+fn launcher_releases_in(list: &horizon_release_sign::dist::Releases) -> Vec<Release> {
+    match launcher_release_list() {
+        Ok(fork_list) => parse_github_launcher_releases(&fork_list),
+        Err(_) => parse_releases(list, launcher_asset(), is_launcher_tag),
+    }
+}
+
+fn parse_github_launcher_releases(list: &serde_json::Value) -> Vec<Release> {
+    let want_asset = launcher_asset();
+    let Some(items) = list.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !is_launcher_tag(tag) {
+            continue;
+        }
+        let asset = want_asset.and_then(|name| {
+            item.get("assets")?.as_array()?.iter().find_map(|a| {
+                if a.get("name").and_then(|v| v.as_str()) == Some(name) {
+                    let url = a.get("browser_download_url")?.as_str()?.to_owned();
+                    let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                    Some((url, size))
+                } else {
+                    None
+                }
+            })
+        });
+        let published = item
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let (date, time) = match published.split_once('T') {
+            Some((d, t)) => (d.to_owned(), t.get(..5).unwrap_or("").to_owned()),
+            None => (published.to_owned(), String::new()),
+        };
+
+        out.push(Release {
+            tag: tag.to_owned(),
+            name: item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(tag)
+                .to_owned(),
+            body: item
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned(),
+            date,
+            time,
+            asset,
+            prerelease: item
+                .get("prerelease")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            nightly: None,
+        });
+    }
+    out
+}
+
 /// Load the game's release list and both update kinds from the same snapshot. A list error
 /// reaches both.
 pub fn releases_and_updates(
@@ -4692,18 +4714,30 @@ fn fill_stage_from_github(
     asset: &str,
     progress: &impl Fn(f32),
 ) -> Result<Staged, String> {
-    let url = format!("https://github.com/Hoowdy/horizon/releases/download/{tag}/{asset}");
+    let url = format!("https://github.com/{LAUNCHER_REPO}/releases/download/{tag}/{asset}");
     let archive = stage.join(archive_name(asset));
 
-    // Use whatever HTTP download helper backend.rs / mojang.rs already uses
-    // to stream `url` to `archive` and call `progress(fraction)`.
-    download_file(&url, &archive, progress)?;
+    let response = get(&url)?;
+    let size = response
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    save_checked_until(
+        response.into_reader(),
+        size,
+        asset,
+        "",
+        &archive,
+        progress,
+        &|| Ok(()),
+    )?;
+    let sha256 = file_sha256(&archive)?;
 
     let staged = |payload| {
         Ok(Staged {
             tag: tag.to_owned(),
             payload,
-            sha256: String::new(),
+            sha256: sha256.clone(),
         })
     };
     if appimage_path().is_some() {
