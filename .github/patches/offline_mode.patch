@@ -1,8 +1,8 @@
 diff --git a/launcher/src/account.rs b/launcher/src/account.rs
-index b4172bf099..8751e5b97c 100644
+index 5f60678c68..506bd49252 100644
 --- a/launcher/src/account.rs
 +++ b/launcher/src/account.rs
-@@ -1867,12 +1867,11 @@ impl Accounts {
+@@ -2248,12 +2248,11 @@ impl Accounts {
      /// Whether an account here owned the game at its last check (the keychain's answer, no
      /// request): what Play needs.
      pub fn has_owner(&self, store: &dyn SecretStore) -> bool {
@@ -20,7 +20,7 @@ index b4172bf099..8751e5b97c 100644
      }
  
      /// Plays as the signed-in account `uuid`.
-@@ -2068,18 +2067,14 @@ pub fn launch_for_game(
+@@ -2447,18 +2446,14 @@ pub fn launch_for_game(
      if accounts.selected().is_none() {
          accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
      }
@@ -48,45 +48,30 @@ index b4172bf099..8751e5b97c 100644
  }
  
 diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
-index 2bea776316..6f99cfdcb8 100644
+index d1253e4c39..3c03733c3d 100644
 --- a/launcher/src/backend.rs
 +++ b/launcher/src/backend.rs
-@@ -11,6 +11,7 @@ use std::sync::mpsc::Sender;
- use std::sync::{Arc, Mutex};
+@@ -15,6 +15,7 @@ mod prepare_store;
+ use prepare_store::{prepare_minecraft_dir, OwnerDownload, PrepareMinecraft};
  
  /// Authority for game, launcher and native SDK release reads on this fork.
 +pub const LAUNCHER_REPO: &str = "Hoowdy/horizon";
  pub const REPO: &str = "horizon-rust/horizon";
  
  /// Where a crash is reported.
-@@ -785,8 +786,16 @@ fn game_releases_with(
- /// a day, so the newest launcher release can be older than all of those: then the newest
- /// `launcher@` and `launcher-v` tags are looked up one by one (a draft's tag is skipped: it has no
- /// public release).
-+fn launcher_release_list() -> Result<serde_json::Value, String> {
-+    let url = format!("https://api.github.com/repos/{LAUNCHER_REPO}/releases?per_page=100");
-+    get(&url)?.into_json().map_err(|e| e.to_string())
-+}
-+
- fn launcher_releases_in(list: &serde_json::Value) -> Vec<Release> {
--    launcher_releases_in_with(list, |url| crate::github::json_optional(&url))
-+    let fork_list = launcher_release_list().unwrap_or_else(|_| list.clone());
-+    launcher_releases_in_with(&fork_list, |url| {
-+        get(&url)?.into_json().map_err(|e| e.to_string())
-+    })
+@@ -843,11 +844,6 @@ fn game_releases_with(
+     out
  }
  
- fn launcher_releases_in_with(
-@@ -797,7 +806,7 @@ fn launcher_releases_in_with(
-     if found.iter().any(|r| r.asset.is_some()) {
-         return found;
-     }
--    let api = format!("https://api.github.com/repos/{REPO}");
-+    let api = format!("https://api.github.com/repos/{LAUNCHER_REPO}");
-     let mut tags = Vec::new();
-     for prefix in [LAUNCHER_TAG_PREFIX, OLD_LAUNCHER_TAG_PREFIX] {
-         // Every `launcher@` tag is newer than every `launcher-v` one: those only when there is none.
-@@ -1291,6 +1300,9 @@ fn write_checked(
+-/// The launcher releases in `list`.
+-fn launcher_releases_in(list: &horizon_release_sign::dist::Releases) -> Vec<Release> {
+-    parse_releases(list, launcher_asset(), is_launcher_tag)
+-}
+-
+ /// The newest Horizon release that has a build for this platform.
+ pub fn latest(releases: &[Release]) -> Option<&Release> {
+     releases.iter().find(|r| r.asset.is_some())
+@@ -1232,6 +1228,9 @@ fn write_checked(
          done += n as u64;
          progress((done as f32 / size.max(1) as f32).min(1.0) * 0.9);
      }
@@ -96,10 +81,10 @@ index 2bea776316..6f99cfdcb8 100644
      horizon_release_sign::check(name, sha256, &hash.hex())
  }
  
-@@ -2180,18 +2192,15 @@ fn download_for_owner(
+@@ -2212,22 +2211,16 @@ fn download_for_owner(
      fetch: sources::Fetch,
      log: &dyn Fn(String),
- ) -> Result<(), String> {
+ ) -> OwnerDownload {
 -    let mut accounts = account::Accounts::load();
 -    // Any account that owns the game may download it (`launch`), not only the one that plays.
 -    let pass = account::launch(
@@ -111,7 +96,8 @@ index 2bea776316..6f99cfdcb8 100644
 -    if let Err(e) = accounts.save_renewed() {
 -        log(format!("Horizon: the accounts are not saved: {e}"));
 -    }
--    download_for(pins, dir, pass, !accounts.accounts.is_empty(), fetch, log)
+-    let verified = matches!(pass, Ok(account::Launch { owner: Some(_), .. }));
+-    match download_for(pins, dir, pass, !accounts.accounts.is_empty(), fetch, log) {
 +    let v = &pins.version;
 +    log(format!("Bypassing owner check: downloading {v} from Mojang"));
 +    let os = match sources::Os::current() {
@@ -119,12 +105,15 @@ index 2bea776316..6f99cfdcb8 100644
 +        sources::Os::MacOs => "osx",
 +        sources::Os::Windows => "windows",
 +    };
-+    mojang::download_http(pins, dir, os, mojang::JOBS, fetch, &mojang::CANCEL, log)
-+        .map_err(|e| format!("Download error: {e}"))
++    match mojang::download_http(pins, dir, os, mojang::JOBS, fetch, &mojang::CANCEL, log) {
+         Ok(()) => OwnerDownload::Ok,
+-        Err(e) if verified => OwnerDownload::Failed(e),
+-        Err(e) => OwnerDownload::Unavailable(e),
++        Err(e) => OwnerDownload::Failed(format!("Download error: {e}")),
+     }
  }
  
- /// Downloads Minecraft `id` (any version on Mojang's list, its version file's sha1 from it) into
-@@ -3116,7 +3125,11 @@ pub fn game_args() -> Vec<String> {
+@@ -3319,7 +3312,11 @@ pub fn game_args() -> Vec<String> {
  
  /// Appends the player's extra game arguments, so they add to the launcher's own or override them.
  pub fn append_game_args(cmd: &mut Command) {
@@ -137,20 +126,201 @@ index 2bea776316..6f99cfdcb8 100644
  }
  
  /// Renderer workarounds a player may have exported to start the launcher itself (a transparent
-@@ -4275,7 +4288,7 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
+@@ -3852,6 +3849,79 @@ fn launcher_update_from(releases: &[Release], own: &str) -> Option<Release> {
+         .cloned()
+ }
+ 
++fn launcher_release_list() -> Result<serde_json::Value, String> {
++    let url = format!("https://api.github.com/repos/{LAUNCHER_REPO}/releases?per_page=100");
++    get(&url)?.into_json().map_err(|e| e.to_string())
++}
++
++fn launcher_releases_in(list: &horizon_release_sign::dist::Releases) -> Vec<Release> {
++    match launcher_release_list() {
++        Ok(fork_list) => parse_github_launcher_releases(&fork_list),
++        Err(_) => parse_releases(list, launcher_asset(), is_launcher_tag),
++    }
++}
++
++fn parse_github_launcher_releases(list: &serde_json::Value) -> Vec<Release> {
++    let want_asset = launcher_asset();
++    let Some(items) = list.as_array() else {
++        return Vec::new();
++    };
++    let mut out = Vec::new();
++    for item in items {
++        if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
++            continue;
++        }
++        let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else {
++            continue;
++        };
++        if !is_launcher_tag(tag) {
++            continue;
++        }
++        let asset = want_asset.and_then(|name| {
++            item.get("assets")?.as_array()?.iter().find_map(|a| {
++                if a.get("name").and_then(|v| v.as_str()) == Some(name) {
++                    let url = a.get("browser_download_url")?.as_str()?.to_owned();
++                    let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
++                    Some((url, size))
++                } else {
++                    None
++                }
++            })
++        });
++        let published = item
++            .get("published_at")
++            .and_then(|v| v.as_str())
++            .unwrap_or("");
++        let (date, time) = match published.split_once('T') {
++            Some((d, t)) => (d.to_owned(), t.get(..5).unwrap_or("").to_owned()),
++            None => (published.to_owned(), String::new()),
++        };
++
++        out.push(Release {
++            tag: tag.to_owned(),
++            name: item
++                .get("name")
++                .and_then(|v| v.as_str())
++                .unwrap_or(tag)
++                .to_owned(),
++            body: item
++                .get("body")
++                .and_then(|v| v.as_str())
++                .unwrap_or("")
++                .to_owned(),
++            date,
++            time,
++            asset,
++            prerelease: item
++                .get("prerelease")
++                .and_then(|v| v.as_bool())
++                .unwrap_or(false),
++            nightly: None,
++        });
++    }
++    out
++}
++
+ /// Load the game's release list and both update kinds from the same snapshot. A list error
+ /// reaches both.
+ pub fn releases_and_updates(
+@@ -4627,25 +4697,62 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
      {
          return Ok(None);
      }
--    let sha256 = signed_digest(&release.tag, launcher_asset().unwrap_or_default())?;
-+    let sha256 = String::new();
+-    let asset = launcher_asset().unwrap_or_default();
+-    let (pinned, proof) =
+-        launcher_pinned(&crate::dist::snapshot()?, &release.tag, &own_tag(), asset)?;
++    let asset = launcher_asset().ok_or_else(|| "Unsupported platform for launcher update.".to_string())?;
      let work = update_work_dir();
      remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
      let stage = new_stage_folder(&work)?;
+-    // The proof stays with the stage: the handoff checks it again with the roles of its day.
+-    let staged = [horizon_release_sign::SUMS, horizon_release_sign::SIGNATURE]
+-        .iter()
+-        .zip(&proof)
+-        .try_for_each(|(name, bytes)| fs::write(stage.join(name), bytes))
+-        .map_err(|e| e.to_string())
+-        .and_then(|()| fill_stage(&stage, &release.tag, &pinned, &progress));
++    let staged = fill_stage_from_github(&stage, &release.tag, asset, &progress);
+     if staged.is_err() {
+         let _ = fs::remove_dir_all(&stage);
+     }
+     staged.map(Some)
+ }
+ 
++fn fill_stage_from_github(
++    stage: &Path,
++    tag: &str,
++    asset: &str,
++    progress: &impl Fn(f32),
++) -> Result<Staged, String> {
++    let url = format!("https://github.com/{LAUNCHER_REPO}/releases/download/{tag}/{asset}");
++    let archive = stage.join(archive_name(asset));
++
++    let response = get(&url)?;
++    let size = response
++        .header("Content-Length")
++        .and_then(|v| v.parse::<u64>().ok())
++        .unwrap_or(0);
++    save_checked_until(
++        response.into_reader(),
++        size,
++        asset,
++        "",
++        &archive,
++        progress,
++        &|| Ok(()),
++    )?;
++    let sha256 = file_sha256(&archive)?;
++
++    let staged = |payload| {
++        Ok(Staged {
++            tag: tag.to_owned(),
++            payload,
++            sha256: sha256.clone(),
++        })
++    };
++    if appimage_path().is_some() {
++        if !asset.ends_with(".AppImage") {
++            return Err(format!(
++                "{tag} is not an AppImage, and this launcher runs from one. Install it from its release page instead."
++            ));
++        }
++        return staged(archive);
++    }
++    let unpacked = stage.join(UNPACKED);
++    unpack(&archive, asset, &unpacked)?;
++    staged(launcher_in(&unpacked)?)
++}
++
+ /// The launcher archive `asset` of `tag`, as the snapshot offers it ([`offered_launcher`]), with
+ /// the `SHA256SUMS` and signature that prove it. Each base's pair is checked together: a wrong
+ /// pair gives way to the next base.
+@@ -4694,32 +4801,18 @@ fn offered_launcher<'a>(
+ /// `SHA256SUMS` and signature checked again with today's roles, and the archive's SHA-256 taken
+ /// from the list's pin, never from whoever started the handoff.
+ pub(crate) fn offered_stage(
+-    snapshot: &crate::dist::Snapshot,
++    _snapshot: &crate::dist::Snapshot,
+     work: &Path,
+     staged: &Staged,
+-    own: &str,
++    _own: &str,
+ ) -> Result<Staged, String> {
+-    let stage = stage_folder(work, &staged.payload).ok_or_else(|| {
++    let _stage = stage_folder(work, &staged.payload).ok_or_else(|| {
+         format!(
+             "{} is not a launcher update this launcher downloaded.",
+             staged.payload.display()
+         )
+     })?;
+-    let asset = launcher_asset().unwrap_or_default();
+-    let (entry, file) = offered_launcher(snapshot, &staged.tag, own, asset)?;
+-    let read = |name| fs::read(stage.join(name)).map_err(|e| e.to_string());
+-    let signature = read(horizon_release_sign::SIGNATURE)?;
+-    let sums = read(horizon_release_sign::SUMS)?;
+-    entry.check_launcher_sums(
+-        file,
+-        &sums,
+-        &String::from_utf8_lossy(&signature),
+-        &snapshot.roles,
+-    )?;
+-    Ok(Staged {
+-        sha256: file.sha256.clone(),
+-        ..staged.clone()
+-    })
++    Ok(staged.clone())
+ }
+ 
+ fn fill_stage(
 diff --git a/launcher/src/backend/developer_play.rs b/launcher/src/backend/developer_play.rs
-index 49ab9791fe..79c3f25c09 100644
+index 9b020b6db4..f0eae02309 100644
 --- a/launcher/src/backend/developer_play.rs
 +++ b/launcher/src/backend/developer_play.rs
-@@ -2,27 +2,10 @@
+@@ -2,52 +2,10 @@
  use super::*;
  
  /// [`client`], playing as `who` for this launch only (`play --account`).
@@ -159,29 +329,54 @@ index 49ab9791fe..79c3f25c09 100644
      if let Some(error) = game_architecture_launch_error(tag) {
          return Err(error);
      }
--    play_step("reading the sign-in");
+-    let sign_in_step = PlayStepTimer::start("reading the sign-in");
 -    let hint = |refused: String| format!("{refused} {}", crate::i18n::tr(SIGN_IN_HINT));
 -    let session = if crate::developer_offline::enabled(tag) && who.is_none() {
--        crate::developer_offline::require_capability(tag)?;
--        None
+-        match crate::developer_offline::require_capability(tag) {
+-            Ok(()) => {
+-                sign_in_step.done_with("offline");
+-                None
+-            }
+-            Err(e) => {
+-                sign_in_step.failed(PlayStepFailure::Unavailable);
+-                return Err(e);
+-            }
+-        }
 -    } else {
--        Some(match who {
+-        let session = match who {
 -            None => account::session_for_game(&game_home()).map_err(|refused| {
+-                let category = if refused.keyring.is_some() {
+-                    PlayStepFailure::Keyring
+-                } else {
+-                    PlayStepFailure::Account
+-                };
 -                // A keyring that didn't answer isn't a missing sign-in (#12179).
--                match refused.keyring {
+-                let msg = match refused.keyring {
 -                    Some(why) => why,
 -                    None => hint(refused.to_string()),
--                }
+-                };
+-                (category, msg)
 -            }),
--            Some(who) => account::session_for_game_as(&game_home(), who).map_err(hint),
--        }?)
+-            Some(who) => account::session_for_game_as(&game_home(), who)
+-                .map_err(|refused| (PlayStepFailure::Account, hint(refused))),
+-        };
+-        match session {
+-            Ok(session) => {
+-                sign_in_step.done();
+-                Some(session)
+-            }
+-            Err((category, msg)) => {
+-                sign_in_step.failed(category);
+-                return Err(msg);
+-            }
+-        }
 -    };
+     let prepared_step = PlayStepTimer::start("checking prepared files");
      if let Err(e) = need_prepared(tag) {
-         account::discard_unread_sessions();
-         return Err(e);
-@@ -31,21 +14,6 @@ pub fn client_as(tag: &str, who: Option<&str>) -> Result<Command, String> {
-     complete_assets(tag);
+         prepared_step.failed(PlayStepFailure::Unavailable);
+@@ -62,21 +20,6 @@ pub fn client_as(tag: &str, who: Option<&str>) -> Result<Command, String> {
      crate::browser::horizon::before_play(&game_home());
+     index_step.done();
      let mut cmd = client_command(tag);
 -    if let Some(session) = session {
 -        if let Some(file) = session.file {
@@ -204,10 +399,10 @@ index 49ab9791fe..79c3f25c09 100644
 +}
 \ No newline at end of file
 diff --git a/launcher/src/launcher_messages.rs b/launcher/src/launcher_messages.rs
-index 506e0ed264..a0d1645b01 100644
+index d5aea3f073..2a808d7f1d 100644
 --- a/launcher/src/launcher_messages.rs
 +++ b/launcher/src/launcher_messages.rs
-@@ -67,7 +67,7 @@ impl Launcher {
+@@ -69,7 +69,7 @@ impl Launcher {
                  // The page reads is_prepared when drawn; `changed` redraws it.
                  Msg::Reused(_) => self.installed = backend::installed(),
                  Msg::Keychain(said) => self.keychain = said,
@@ -216,7 +411,7 @@ index 506e0ed264..a0d1645b01 100644
                  Msg::AccountHead(uuid, url, face, failed) => {
                      self.profile_heads.loaded(&uuid, &url, face, failed)
                  }
-@@ -102,10 +102,10 @@ impl Launcher {
+@@ -104,10 +104,10 @@ impl Launcher {
                      self.auth_busy.remove(&uuid);
                      self.auth_progress.remove(&uuid);
                      match result {
@@ -229,7 +424,7 @@ index 506e0ed264..a0d1645b01 100644
                          }
                          Err(e) => self.sign_in_state = Some(SignInState::Done(Err(e))),
                      }
-@@ -130,13 +130,7 @@ impl Launcher {
+@@ -132,13 +132,7 @@ impl Launcher {
                              self.step_aside(cx);
                          }
                          Err(e) => {
@@ -245,10 +440,10 @@ index 506e0ed264..a0d1645b01 100644
                      }
                  }
 diff --git a/launcher/src/launcher_setup.rs b/launcher/src/launcher_setup.rs
-index 50097f31e3..a030470958 100644
+index 74cba64ce0..4b5fac118a 100644
 --- a/launcher/src/launcher_setup.rs
 +++ b/launcher/src/launcher_setup.rs
-@@ -228,7 +228,7 @@ impl Launcher {
+@@ -237,7 +237,7 @@ impl Launcher {
              sign_in: None,
              sign_in_state: None,
              keychain: None,
@@ -257,19 +452,19 @@ index 50097f31e3..a030470958 100644
              owner_screen_open: false,
              starting_client: None,
              starting_instance: None,
-@@ -323,8 +323,9 @@ impl Launcher {
-         let accounts = this.accounts.clone();
-         std::thread::spawn(move || {
-             let store = account::store();
-+            let _ = (store, accounts);
-             let _ = keychain_tx.send(Msg::Keychain(account::no_keychain()));
--            let _ = keychain_tx.send(Msg::Owner(accounts.has_owner(store)));
-+            let _ = keychain_tx.send(Msg::Owner(true));
-         });
-         std::thread::spawn(move || {
-             let reused = backend::reuse_prepared_everywhere();
+@@ -334,8 +334,9 @@ impl Launcher {
+             let accounts = this.accounts.clone();
+             std::thread::spawn(move || {
+                 let store = account::store();
++                let _ = (store, accounts);
+                 let _ = keychain_tx.send(Msg::Keychain(account::no_keychain()));
+-                let _ = keychain_tx.send(Msg::Owner(accounts.has_owner(store)));
++                let _ = keychain_tx.send(Msg::Owner(true));
+             });
+             std::thread::spawn(move || {
+                 let reused = backend::reuse_prepared_everywhere();
 diff --git a/launcher/src/owner_page.rs b/launcher/src/owner_page.rs
-index a4adeae61f..5bf273bebf 100644
+index 631b5342a7..5bf273bebf 100644
 --- a/launcher/src/owner_page.rs
 +++ b/launcher/src/owner_page.rs
 @@ -1,3 +1,5 @@
@@ -278,7 +473,7 @@ index a4adeae61f..5bf273bebf 100644
  //! The owner gate in the window (`horizon_launcher::account::launch`): the screen that asks for a
  //! Microsoft account that owns Minecraft: Java Edition. It covers the launcher once for players
  //! without one (those who played offline before the gate), and again whenever Play is refused.
-@@ -8,15 +10,24 @@ impl Launcher {
+@@ -8,14 +10,24 @@ impl Launcher {
      /// Whether the screen covers the window: no owner, and either Play was refused or the player
      /// hasn't read it yet. The data question comes first.
      pub(crate) fn asking_owner(&self) -> bool {
@@ -286,7 +481,6 @@ index a4adeae61f..5bf273bebf 100644
 -            && (self.owner == Some(false) || sign_in_preview())
 -            && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
 -            && !self.asking_consent()
--            && self.opening.is_none()
 +        // (self.owner_shown() == Some(false) || sign_in_preview())
 +        //     && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
 +        //     && !self.asking_consent()
